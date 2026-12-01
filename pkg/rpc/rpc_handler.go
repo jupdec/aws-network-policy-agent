@@ -20,6 +20,7 @@ import (
 
 	"github.com/aws/aws-network-policy-agent/controllers"
 	"github.com/aws/aws-network-policy-agent/pkg/ebpf"
+	fwrp "github.com/aws/aws-network-policy-agent/pkg/fwruleprocessor"
 	"github.com/aws/aws-network-policy-agent/pkg/logger"
 	"github.com/aws/aws-network-policy-agent/pkg/utils"
 
@@ -88,13 +89,14 @@ func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (
 		log().Errorf("Attaching eBPF probe failed for pod: %s namespace: %s, error: %v", in.K8S_POD_NAME, in.K8S_POD_NAMESPACE, err)
 		return nil, err
 	}
-	var podState, clusterPolicyState int
+	var ingressPodState, egressPodState, clusterPolicyState int
 
+	defaultPodState := ebpf.DEFAULT_ALLOW
 	if utils.IsStrictMode(in.NETWORK_POLICY_MODE) {
-		podState = ebpf.DEFAULT_DENY
-	} else {
-		podState = ebpf.DEFAULT_ALLOW
+		defaultPodState = ebpf.DEFAULT_DENY
 	}
+	ingressPodState = defaultPodState
+	egressPodState = defaultPodState
 
 	clusterPolicyState = ebpf.DEFAULT_ALLOW
 
@@ -116,7 +118,8 @@ func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (
 
 		if policiesAvailableInLocalCache {
 			//Derive Ingress and Egress Firewall Rules and Update the relevant eBPF maps
-			ingressRules, egressRules, _ :=
+			var ingressRules, egressRules []fwrp.EbpfFirewallRules
+			ingressRules, egressRules, ingressPodState, egressPodState, _ =
 				s.policyReconciler.DeriveFireWallRulesPerPodIdentifier(podIdentifier, in.K8S_POD_NAMESPACE)
 
 			err = s.policyReconciler.GeteBPFClient().UpdateEbpfMaps(podIdentifier, ingressRules, egressRules)
@@ -124,7 +127,6 @@ func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (
 				log().Errorf("Network Policy map update(s) failed for podIdentifier: %s, error: %v", podIdentifier, err)
 				return nil, err
 			}
-			podState = ebpf.POLICIES_APPLIED
 		}
 
 		if clusterPolicyAvailableInLocalCache {
@@ -140,9 +142,14 @@ func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (
 			clusterPolicyState = ebpf.POLICIES_APPLIED
 		}
 
-		err = s.policyReconciler.GeteBPFClient().UpdatePodStateEbpfMaps(podIdentifier, ebpf.POD_STATE_MAP_KEY, podState, true, true)
+		err = s.policyReconciler.GeteBPFClient().UpdatePodStateEbpfMaps(podIdentifier, ebpf.POD_STATE_MAP_KEY, ingressPodState, true, false)
 		if err != nil {
-			log().Errorf("Pod state map update failed for podIdentifier: %s, while updating network policy state, error: %v", podIdentifier, err)
+			log().Errorf("Pod ingress state map update failed for podIdentifier: %s, error: %v", podIdentifier, err)
+			return nil, err
+		}
+		err = s.policyReconciler.GeteBPFClient().UpdatePodStateEbpfMaps(podIdentifier, ebpf.POD_STATE_MAP_KEY, egressPodState, false, true)
+		if err != nil {
+			log().Errorf("Pod egress state map update failed for podIdentifier: %s, error: %v", podIdentifier, err)
 			return nil, err
 		}
 
@@ -157,8 +164,8 @@ func (s *server) EnforceNpToPod(ctx context.Context, in *rpc.EnforceNpRequest) (
 		if !(policiesAvailableInLocalCache || clusterPolicyAvailableInLocalCache) {
 
 			log().Debugf("No active policies present for podIdentifier: %s", podIdentifier)
-			log().Infof("Updating pod_state map to default allow/default deny for podIdentifier: %s for network policy state, value: %d", podIdentifier, podState)
-			err = s.policyReconciler.GeteBPFClient().UpdatePodStateEbpfMaps(podIdentifier, ebpf.POD_STATE_MAP_KEY, podState, true, true)
+			log().Infof("Updating pod_state map to default allow/default deny for podIdentifier: %s for network policy state, value: %d", podIdentifier, defaultPodState)
+			err = s.policyReconciler.GeteBPFClient().UpdatePodStateEbpfMaps(podIdentifier, ebpf.POD_STATE_MAP_KEY, defaultPodState, true, true)
 			if err != nil {
 				log().Errorf("Pod state map update failed for podIdentifier: %s, while updating network policy state, error: %v", podIdentifier, err)
 				return nil, err

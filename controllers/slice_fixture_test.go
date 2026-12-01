@@ -367,10 +367,14 @@ func (fx *cpeFixture) assertClusterPolicyRulesCleared(podIdentifier string) {
 }
 
 func (fx *cpeFixture) clusterPolicyState(podIdentifier string) (int, bool) {
-	state, ok := fx.bpf.PodStateByIdentifier[ebpf.PodStateKey{
-		PodIdentifier: podIdentifier,
-		MapKey:        ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY,
-	}]
+	k := ebpf.PodStateKey{PodIdentifier: podIdentifier, MapKey: ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY}
+	state, ok := fx.bpf.IngressCpPodStateByIdentifier[k]
+	return state, ok
+}
+
+func (fx *cpeFixture) clusterPolicyEgressState(podIdentifier string) (int, bool) {
+	k := ebpf.PodStateKey{PodIdentifier: podIdentifier, MapKey: ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY}
+	state, ok := fx.bpf.EgressCpPodStateByIdentifier[k]
 	return state, ok
 }
 
@@ -607,11 +611,34 @@ func (fx *peFixture) egressCIDRs(podIdentifier string) []string {
 }
 
 func (fx *peFixture) podState(podIdentifier string) (int, bool) {
-	state, ok := fx.bpf.PodStateByIdentifier[ebpf.PodStateKey{
-		PodIdentifier: podIdentifier,
-		MapKey:        ebpf.POD_STATE_MAP_KEY,
-	}]
+	// Return the ingress pod_state. With per-direction writes, ingress is written first
+	// and represents whether the pod has any namespace-tier policies applied. Use
+	// IngressPodStateByIdentifier when available (populated by the per-direction writes);
+	// fall back to PodStateByIdentifier for paths that still use combined writes.
+	k := ebpf.PodStateKey{PodIdentifier: podIdentifier, MapKey: ebpf.POD_STATE_MAP_KEY}
+	if state, ok := fx.bpf.IngressPodStateByIdentifier[k]; ok {
+		return state, true
+	}
+	state, ok := fx.bpf.PodStateByIdentifier[k]
 	return state, ok
+}
+
+// podStateActive returns POLICIES_APPLIED if any direction is POLICIES_APPLIED, so tests
+// that only care whether the pod has active policies can check without picking a direction.
+func (fx *peFixture) podStateActive(podIdentifier string) (int, bool) {
+	k := ebpf.PodStateKey{PodIdentifier: podIdentifier, MapKey: ebpf.POD_STATE_MAP_KEY}
+	iState, iOK := fx.bpf.IngressPodStateByIdentifier[k]
+	eState, eOK := fx.bpf.EgressPodStateByIdentifier[k]
+	if iOK && eOK {
+		if iState == ebpf.POLICIES_APPLIED || eState == ebpf.POLICIES_APPLIED {
+			return ebpf.POLICIES_APPLIED, true
+		}
+		if iState < eState {
+			return iState, true
+		}
+		return eState, true
+	}
+	return fx.podState(podIdentifier)
 }
 
 // clusterTierState reads the cluster-policy half of the pod-state map. The namespaced

@@ -345,22 +345,28 @@ func (r *ClusterPolicyEndpointsReconciler) configureClusterPolicyBPFProbes(podId
 
 func (r *ClusterPolicyEndpointsReconciler) updateClusterPolicyBPFMaps(podIdentifier string, ingressRules, egressRules []fwrp.EbpfFirewallRules) error {
 
-	state := ebpf.POLICIES_APPLIED
-
 	err := r.ebpfClient.UpdateClusterPolicyEbpfMaps(podIdentifier, ingressRules, egressRules)
 	if err != nil {
 		log().Errorf("Cluster Policy Map update(s) failed for podIdentifier %s: %v", podIdentifier, err)
 		return err
 	}
 
-	if len(ingressRules) == 0 && len(egressRules) == 0 {
-		// Default state for cluster network policies when no rules are applied
-		state = ebpf.DEFAULT_ALLOW
+	// DEFAULT_ALLOW for an empty direction lets the tier return PASS so the Baseline can deny.
+	ingressState := ebpf.POLICIES_APPLIED
+	if len(ingressRules) == 0 {
+		ingressState = ebpf.DEFAULT_ALLOW
+	}
+	egressState := ebpf.POLICIES_APPLIED
+	if len(egressRules) == 0 {
+		egressState = ebpf.DEFAULT_ALLOW
 	}
 
-	err = r.ebpfClient.UpdatePodStateEbpfMaps(podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, state, true, true)
-	if err != nil {
-		log().Errorf("Cluster Policy pod state maps update(s) failed for podIdentifier %s: %v", podIdentifier, err)
+	if err = r.ebpfClient.UpdatePodStateEbpfMaps(podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, ingressState, true, false); err != nil {
+		log().Errorf("Cluster Policy ingress pod state maps update(s) failed for podIdentifier %s: %v", podIdentifier, err)
+		return err
+	}
+	if err = r.ebpfClient.UpdatePodStateEbpfMaps(podIdentifier, ebpf.CLUSTER_POLICY_POD_STATE_MAP_KEY, egressState, false, true); err != nil {
+		log().Errorf("Cluster Policy egress pod state maps update(s) failed for podIdentifier %s: %v", podIdentifier, err)
 		return err
 	}
 
